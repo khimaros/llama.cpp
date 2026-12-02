@@ -481,6 +481,7 @@ struct llama_model_nanbeige : public llama_model_base {
     llama_model_nanbeige(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    std::vector<int32_t> default_layer_schedule() const override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
     int  n_loops = 1;
@@ -1904,6 +1905,7 @@ struct llama_model_metis16 : public llama_model_base {
     llama_model_metis16(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    int layer_phys(int il) const override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
     uint32_t n_pass       = 1;
@@ -2206,6 +2208,7 @@ struct llama_model_hrm_text : public llama_model_base {
     llama_model_hrm_text(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    int layer_phys(int il) const override;
     uint32_t graph_nodes_per_tensor() const override { return 64; }
 
     struct graph : public llm_graph_context {
@@ -2721,7 +2724,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void post_arch_tensors(llama_model_loader & ml) override;
 
     int n_layer_phys() const override { return n_phys; }
-    int layer_phys(int il) const;
+    int layer_phys(int il) const override;
 
     int      n_phys     = 0;
     uint32_t core_start = 0;

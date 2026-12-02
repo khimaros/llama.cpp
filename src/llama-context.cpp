@@ -2927,7 +2927,12 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes() const {
-    uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
+    const uint32_t n_unique = model.n_layer_unique();
+    uint32_t n_tensors_eff = model.n_tensors();
+    if (n_unique > 0 && model.hparams.n_layer_all > n_unique) {
+        n_tensors_eff = (uint32_t) (((uint64_t) n_tensors_eff * model.hparams.n_layer_all + n_unique - 1) / n_unique);
+    }
+    uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*n_tensors_eff);
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }

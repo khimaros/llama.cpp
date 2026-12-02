@@ -5,33 +5,37 @@ void llama_model_nanbeige::load_arch_hparams(llama_model_loader & ml) {
 
     uint32_t n_loops_u = 1;
     ml.get_key(LLM_KV_NUM_LOOPS, n_loops_u, false);
-    GGML_ASSERT(n_loops_u >= 1);
+    if (n_loops_u < 1) {
+        throw std::runtime_error(format("nanbeige: invalid num_loops %u", n_loops_u));
+    }
 
     skip_loop_final_norm = false;
     ml.get_key(LLM_KV_SKIP_LOOP_FINAL_NORM, skip_loop_final_norm, false);
 
     n_layer_phys = (int) hparams.n_layer();
 
-    // Bound-check before casting: signed int mul can overflow and bypass the guard.
-    GGML_ASSERT((size_t) n_layer_phys * (size_t) n_loops_u <= (size_t) LLAMA_MAX_LAYERS);
+    if ((size_t) n_layer_phys > (size_t) LLAMA_MAX_LAYERS / (size_t) n_loops_u) {
+        throw std::runtime_error(format("nanbeige: %d layers x %u loops exceeds maximum %d",
+                n_layer_phys, n_loops_u, LLAMA_MAX_LAYERS));
+    }
     n_loops = (int) n_loops_u;
 
-    // Expand logical layer count before load_tensors() allocates layers / KV.
-    if (n_loops > 1) {
-        for (int j = 1; j < n_loops; ++j) {
-            for (int i = 0; i < n_layer_phys; ++i) {
-                const int dst = i + j * n_layer_phys;
-                hparams.n_head_arr[dst]    = hparams.n_head_arr[i];
-                hparams.n_head_kv_arr[dst] = hparams.n_head_kv_arr[i];
-                hparams.n_ff_arr[dst]      = hparams.n_ff_arr[i];
-                hparams.is_swa_impl[dst]   = hparams.is_swa_impl[i];
-                hparams.is_recr_impl[dst]  = hparams.is_recr_impl[i];
-            }
-        }
-        hparams.n_layer_all = (uint32_t) ((size_t) n_layer_phys * (size_t) n_loops);
-    }
-
     type = LLM_TYPE_UNKNOWN;
+}
+
+std::vector<int32_t> llama_model_nanbeige::default_layer_schedule() const {
+    if (n_loops <= 1) {
+        return {};
+    }
+    const int n_phys = n_layer_phys > 0 ? n_layer_phys : (int) hparams.n_layer();
+    std::vector<int32_t> sched;
+    sched.reserve((size_t) n_phys * (size_t) n_loops);
+    for (int j = 0; j < n_loops; ++j) {
+        for (int i = 0; i < n_phys; ++i) {
+            sched.push_back(i);
+        }
+    }
+    return sched;
 }
 
 void llama_model_nanbeige::load_arch_tensors(llama_model_loader &) {
@@ -45,8 +49,7 @@ void llama_model_nanbeige::load_arch_tensors(llama_model_loader &) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
     }
 
-    const int n_phys = n_layer_phys > 0 ? n_layer_phys : n_layer;
-    for (int i = 0; i < n_phys; ++i) {
+    for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
 
         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
@@ -61,15 +64,6 @@ void llama_model_nanbeige::load_arch_tensors(llama_model_loader &) {
         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
-    }
-
-    // Share physical weights across loops; each slot still has its own KV index.
-    if (n_loops > 1) {
-        for (int j = 1; j < n_loops; ++j) {
-            for (int i = 0; i < n_phys; ++i) {
-                layers[i + j * n_phys] = layers[i];
-            }
-        }
     }
 }
 

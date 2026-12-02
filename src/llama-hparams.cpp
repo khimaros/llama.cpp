@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <numeric>
 
 void llama_hparams::set_swa_pattern(uint32_t n_pattern, bool dense_first) {
     if (dense_first) {
@@ -361,6 +362,81 @@ bool llama_hparams::has_rope(uint32_t il) const {
 
 uint32_t llama_hparams::n_layer() const {
     return n_layer_all - n_layer_nextn;
+}
+
+template <typename T>
+static void remap_layer_arr(
+        std::array<T, LLAMA_MAX_LAYERS> & dst,
+        const std::array<T, LLAMA_MAX_LAYERS> & src,
+        const int32_t * map,
+        size_t n_map,
+        uint32_t n_phys,
+        uint32_t n_nextn,
+        uint32_t n_old_all,
+        typename std::array<T, LLAMA_MAX_LAYERS>::value_type zero = {}) {
+    for (size_t il = 0; il < n_map; ++il) {
+        dst[il] = src[map[il]];
+    }
+    for (uint32_t j = 0; j < n_nextn; ++j) {
+        dst[n_map + j] = src[n_phys + j];
+    }
+    for (uint32_t il = (uint32_t) n_map + n_nextn; il < n_old_all; ++il) {
+        dst[il] = zero;
+    }
+}
+
+void llama_hparams::remap_layers(const int32_t * map, size_t n_map) {
+    const uint32_t n_phys  = n_layer();
+    const uint32_t n_nextn = n_layer_nextn;
+
+    GGML_ASSERT(map != nullptr && n_map > 0);
+    GGML_ASSERT(n_map + n_nextn <= LLAMA_MAX_LAYERS);
+
+    for (size_t il = 0; il < n_map; ++il) {
+        GGML_ASSERT(map[il] >= 0 && (uint32_t) map[il] < n_phys);
+    }
+
+    const llama_hparams src = *this;
+
+    auto remap_arr = [&](auto llama_hparams::* m, auto... zero) {
+        remap_layer_arr(this->*m, src.*m, map, n_map, n_phys, n_nextn, src.n_layer_all, zero...);
+    };
+
+    remap_arr(&llama_hparams::n_head_arr);
+    remap_arr(&llama_hparams::n_head_kv_arr);
+    remap_arr(&llama_hparams::n_ff_arr);
+    remap_arr(&llama_hparams::n_ff_exp_arr);
+    remap_arr(&llama_hparams::n_expert_used_arr);
+    remap_arr(&llama_hparams::rope_pattern);
+    remap_arr(&llama_hparams::is_swa_impl);
+    remap_arr(&llama_hparams::is_recr_impl);
+    remap_arr(&llama_hparams::is_indexer_full_impl);
+    remap_arr(&llama_hparams::dsv4_compress_ratios);
+    remap_arr(&llama_hparams::xielu_alpha_n);
+    remap_arr(&llama_hparams::xielu_alpha_p);
+    remap_arr(&llama_hparams::xielu_beta);
+    remap_arr(&llama_hparams::xielu_eps);
+    remap_arr(&llama_hparams::swiglu_clamp_exp);
+    remap_arr(&llama_hparams::swiglu_clamp_shexp);
+    remap_arr(&llama_hparams::swiglu_clamp);
+    remap_arr(&llama_hparams::deepstack_mapping_arr, -1);
+
+    is_ple_impl.reset();
+    std::iota(kv_source_impl.begin(), kv_source_impl.end(), 0);
+
+    auto remap_special = [&](uint32_t dst, uint32_t p) {
+        is_ple_impl[dst]    = src.is_ple_impl[p];
+        kv_source_impl[dst] = src.kv_source_impl[p] == p ? dst : src.kv_source_impl[p];
+    };
+
+    for (size_t il = 0; il < n_map; ++il) {
+        remap_special((uint32_t) il, (uint32_t) map[il]);
+    }
+    for (uint32_t j = 0; j < n_nextn; ++j) {
+        remap_special((uint32_t) n_map + j, n_phys + j);
+    }
+
+    n_layer_all = (uint32_t) n_map + n_nextn;
 }
 
 bool llama_hparams::use_mrope() const {

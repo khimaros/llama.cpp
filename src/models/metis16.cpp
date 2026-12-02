@@ -165,6 +165,13 @@ void llama_model_metis16::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+int llama_model_metis16::layer_phys(int il) const {
+    if (n_layer_phys == 0 || il < 0) {
+        return il;
+    }
+    return il % (int) n_layer_phys;
+}
+
 std::unique_ptr<llm_graph_context> llama_model_metis16::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }

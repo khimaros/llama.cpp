@@ -94,6 +94,17 @@ void llama_model_hrm_text::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+int llama_model_hrm_text::layer_phys(int il) const {
+    const int lps = (int) hparams.n_hrm_layers_per_stack;
+    const int lc  = (int) hparams.n_hrm_l_cycles;
+    if (lps <= 0 || lc < 0 || il < 0) {
+        return il;
+    }
+    const int stack_idx = (il / lps) % (lc + 1);
+    const int src_base  = stack_idx == lc ? lc * lps : 0;
+    return src_base + (il % lps);
+}
+
 std::unique_ptr<llm_graph_context> llama_model_hrm_text::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }

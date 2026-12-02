@@ -562,6 +562,9 @@ struct llama_hparams {
     // number of effective layers (excludes nextn layers)
     uint32_t n_layer() const;
 
+    // remap trunk layers [0, n_layer()) according to map[0..n_map) and shift trailing nextn layers
+    void remap_layers(const int32_t * map, size_t n_map);
+
     // note that this function uses different SWA parameters from those in the hparams
     // note: inlined on purpose for performance reasons
     // TODO: think of a better place for this function

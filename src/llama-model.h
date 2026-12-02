@@ -975,6 +975,10 @@ struct llama_model {
 
     std::vector<llama_layer> layers;
 
+    // logical trunk layer -> physical layer index when a layer schedule is applied
+    std::vector<int32_t> layer_map;
+    uint32_t n_layer_phys_trunk = 0;
+
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
     // https://sbert.net/docs/sentence_transformer/usage/custom_models.html#structure-of-sentence-transformer-models
@@ -1064,6 +1068,18 @@ struct llama_model {
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 
+    // physical layer whose weights cache slot il uses
+    virtual int layer_phys(int il) const;
+
+    // true when any cache slot aliases or remaps a different physical layer index
+    bool has_aliased_layers() const;
+
+    // count of distinct physical layers referenced by [0, n_layer_all)
+    uint32_t n_layer_unique() const;
+
+    // built-in trunk layer schedule for looped architectures, empty for identity
+    virtual std::vector<int32_t> default_layer_schedule() const { return {}; }
+
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 
     virtual void load_stats  (llama_model_loader & ml) = 0;
@@ -1138,6 +1154,9 @@ struct llama_model_base : public llama_model {
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
+
+    // remap hparams, layers, and device assignments according to a trunk layer schedule
+    void apply_layer_schedule(const std::vector<int32_t> & schedule);
 
     void load_stats  (llama_model_loader & ml) override;
     void load_hparams(llama_model_loader & ml) override;

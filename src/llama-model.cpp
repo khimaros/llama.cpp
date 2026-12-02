@@ -567,7 +567,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     };
 
     auto get_tensor_config = [&]() -> tensor_config {
-        if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16) {
+        if (ud->model->has_aliased_layers()) {
             // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
         }
@@ -1981,6 +1981,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
         }
+        const auto schedule = default_layer_schedule();
+        if (!schedule.empty()) {
+            apply_layer_schedule(schedule);
+        }
         post_arch_tensors(ml);
     }
 
@@ -2599,6 +2603,90 @@ const float * llama_model::tensor_split() const {
 uint32_t llama_model::n_gpu_layers() const {
     // note: plus 1 for the "output" layer
     return params.n_gpu_layers >= 0 ? params.n_gpu_layers : hparams.n_layer_all + 1;
+}
+
+int llama_model::layer_phys(int il) const {
+    if (layer_map.empty()) {
+        return il;
+    }
+    if (il >= 0 && (size_t) il < layer_map.size()) {
+        return layer_map[il];
+    }
+    if (il >= (int) layer_map.size()) {
+        return (int) n_layer_phys_trunk + (il - (int) layer_map.size());
+    }
+    return il;
+}
+
+bool llama_model::has_aliased_layers() const {
+    for (int il = 0; il < (int) hparams.n_layer_all; ++il) {
+        if (layer_phys(il) != il) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t llama_model::n_layer_unique() const {
+    std::bitset<LLAMA_MAX_LAYERS> seen;
+    uint32_t count = 0;
+    for (int il = 0; il < (int) hparams.n_layer_all; ++il) {
+        const int p = layer_phys(il);
+        if (p >= 0 && p < LLAMA_MAX_LAYERS && !seen[p]) {
+            seen.set(p);
+            ++count;
+        }
+    }
+    return count;
+}
+
+void llama_model_base::apply_layer_schedule(const std::vector<int32_t> & schedule) {
+    const uint32_t n_phys  = hparams.n_layer();
+    const uint32_t n_nextn = hparams.n_layer_nextn;
+
+    if (schedule.empty()) {
+        throw std::runtime_error("layer schedule cannot be empty");
+    }
+    if (schedule.size() > LLAMA_MAX_LAYERS || schedule.size() + n_nextn > LLAMA_MAX_LAYERS) {
+        throw std::runtime_error(format("layer schedule has %zu layers (+ %u nextn), exceeding max %d",
+                schedule.size(), n_nextn, LLAMA_MAX_LAYERS));
+    }
+    for (size_t il = 0; il < schedule.size(); ++il) {
+        if (schedule[il] < 0 || (uint32_t) schedule[il] >= n_phys) {
+            throw std::runtime_error(format("layer schedule entry %zu (%d) is out of range [0, %u)",
+                    il, schedule[il], n_phys));
+        }
+    }
+
+    GGML_ASSERT(layers.size() >= n_phys + n_nextn);
+    hparams.remap_layers(schedule.data(), schedule.size());
+
+    std::vector<llama_layer> new_layers(schedule.size() + n_nextn);
+    for (size_t il = 0; il < schedule.size(); ++il) {
+        new_layers[il] = layers[schedule[il]];
+    }
+    for (uint32_t j = 0; j < n_nextn; ++j) {
+        new_layers[schedule.size() + j] = layers[n_phys + j];
+    }
+    layers = std::move(new_layers);
+
+    if (!pimpl->dev_layer.empty()) {
+        GGML_ASSERT(pimpl->dev_layer.size() >= n_phys + n_nextn);
+        std::vector<llama_model::impl::layer_dev> new_dev_layer(schedule.size() + n_nextn);
+        for (size_t il = 0; il < schedule.size(); ++il) {
+            new_dev_layer[il] = pimpl->dev_layer[schedule[il]];
+        }
+        for (uint32_t j = 0; j < n_nextn; ++j) {
+            new_dev_layer[schedule.size() + j] = pimpl->dev_layer[n_phys + j];
+        }
+        pimpl->dev_layer = std::move(new_dev_layer);
+    }
+
+    layer_map = schedule;
+    n_layer_phys_trunk = n_phys;
+
+    LLAMA_LOG_INFO("%s: mapped %zu logical layers onto %u physical layers\n",
+            __func__, schedule.size(), n_phys);
 }
 
 llama_split_mode llama_model::split_mode() const {

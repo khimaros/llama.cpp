@@ -244,6 +244,143 @@ int main() {
         }
     }
 
+    // layer remapping and aliasing helpers
+    {
+        llama_hparams hp = {};
+        hp.n_layer_all   = 4;
+        hp.n_layer_nextn = 1;
+        std::iota(hp.kv_source_impl.begin(), hp.kv_source_impl.end(), 0);
+        for (uint32_t il = 0; il < 4; ++il) {
+            hp.n_head_arr[il]           = 4 + il;
+            hp.n_head_kv_arr[il]        = 1 + il;
+            hp.n_ff_arr[il]             = 100 + il;
+            hp.n_ff_exp_arr[il]         = 200 + il;
+            hp.n_expert_used_arr[il]    = 2 + il;
+            hp.rope_pattern[il]         = il % 2;
+            hp.is_swa_impl[il]          = il == 2 ? 1 : 0;
+            hp.is_recr_impl[il]         = il == 1 ? 1 : 0;
+            hp.is_indexer_full_impl[il] = il == 0 ? 1 : 0;
+            hp.dsv4_compress_ratios[il] = 10 + il;
+            hp.swiglu_clamp[il]         = 0.5f * float(il + 1);
+            hp.xielu_alpha_n[il]        = 0.25f * float(il + 1);
+            hp.deepstack_mapping_arr[il] = int32_t(il) - 1;
+        }
+        hp.is_ple_impl.set(1);
+
+        const std::vector<int32_t> sched = { 0, 1, 2, 1, 2 };
+        hp.remap_layers(sched.data(), sched.size());
+
+        GGML_ASSERT(hp.n_layer() == 5);
+        GGML_ASSERT(hp.n_layer_all == 6);
+        GGML_ASSERT(hp.n_layer_nextn == 1);
+        for (size_t il = 0; il < sched.size(); ++il) {
+            const uint32_t p = (uint32_t) sched[il];
+            GGML_ASSERT(hp.n_head(il) == 4 + p);
+            GGML_ASSERT(hp.n_head_kv(il) == 1 + p);
+            GGML_ASSERT(hp.n_ff(il) == 100 + p);
+            GGML_ASSERT(hp.n_ff_exp(il) == 200 + p);
+            GGML_ASSERT(hp.n_expert_used(il) == 2 + p);
+            GGML_ASSERT(hp.rope_pattern[il] == p % 2);
+            GGML_ASSERT(hp.is_swa(il) == (p == 2));
+            GGML_ASSERT(hp.is_recr(il) == (p == 1));
+            GGML_ASSERT(hp.is_indexer_full(il) == (p == 0));
+            GGML_ASSERT(hp.dsv4_compress_ratios[il] == 10 + p);
+            GGML_ASSERT(hp.is_ple(il) == (p == 1));
+            GGML_ASSERT(hp.swiglu_clamp[il] == 0.5f * float(p + 1));
+            GGML_ASSERT(hp.xielu_alpha_n[il] == 0.25f * float(p + 1));
+            GGML_ASSERT(hp.deepstack_mapping_arr[il] == int32_t(p) - 1);
+            GGML_ASSERT(hp.has_kv(il));
+            GGML_ASSERT(hp.kv_source(il) == il);
+        }
+        // trailing nextn slot shifted from 3 to 5
+        GGML_ASSERT(hp.n_head(5) == 7);
+        GGML_ASSERT(hp.dsv4_compress_ratios[5] == 13);
+        GGML_ASSERT(!hp.is_ple(5));
+        GGML_ASSERT(hp.has_kv(5));
+
+        // shrinking clears stale tail flags
+        const std::vector<int32_t> shrink = { 0, 1 };
+        hp.remap_layers(shrink.data(), shrink.size());
+        GGML_ASSERT(hp.n_layer() == 2);
+        GGML_ASSERT(hp.n_layer_all == 3);
+        GGML_ASSERT(!hp.is_swa_any());
+        GGML_ASSERT(hp.n_head(2) == 7);
+    }
+
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 3);
+        model->hparams.n_layer_nextn = 1;
+        GGML_ASSERT(!model->has_aliased_layers());
+        GGML_ASSERT(model->n_layer_unique() == 3);
+
+        ggml_context_ptr ctx(ggml_init({ 4096, nullptr, true }));
+        for (int i = 0; i < 3; ++i) {
+            model->layers[i].attn_norm = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 4);
+            model->layers[i].k_cache_s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+        }
+        ggml_tensor * norm0 = model->layers[0].attn_norm;
+        ggml_tensor * norm1 = model->layers[1].attn_norm;
+        ggml_tensor * norm2 = model->layers[2].attn_norm;
+        ggml_tensor * ks1   = model->layers[1].k_cache_s;
+
+        auto * base = static_cast<llama_model_base *>(model.get());
+        base->apply_layer_schedule({ 0, 1, 0, 1 });
+
+        GGML_ASSERT(model->hparams.n_layer() == 4);
+        GGML_ASSERT(model->hparams.n_layer_all == 5);
+        GGML_ASSERT(model->layers.size() == 5);
+        GGML_ASSERT(model->layers[0].attn_norm == norm0);
+        GGML_ASSERT(model->layers[1].attn_norm == norm1);
+        GGML_ASSERT(model->layers[2].attn_norm == norm0);
+        GGML_ASSERT(model->layers[3].attn_norm == norm1);
+        GGML_ASSERT(model->layers[3].k_cache_s == ks1);
+        GGML_ASSERT(model->layers[4].attn_norm == norm2);
+        GGML_ASSERT(model->layer_phys(0) == 0);
+        GGML_ASSERT(model->layer_phys(1) == 1);
+        GGML_ASSERT(model->layer_phys(2) == 0);
+        GGML_ASSERT(model->layer_phys(3) == 1);
+        GGML_ASSERT(model->layer_phys(4) == 2);
+        GGML_ASSERT(model->has_aliased_layers());
+        GGML_ASSERT(model->n_layer_unique() == 3);
+
+        // invalid schedules throw
+        auto expect_throw = [&](const std::vector<int32_t> & bad) {
+            bool threw = false;
+            try {
+                std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                init_model(*m, 2);
+                static_cast<llama_model_base *>(m.get())->apply_layer_schedule(bad);
+            } catch (const std::runtime_error &) {
+                threw = true;
+            }
+            GGML_ASSERT(threw);
+        };
+        expect_throw({});
+        expect_throw({ -1 });
+        expect_throw({ 2 });
+        expect_throw(std::vector<int32_t>(LLAMA_MAX_LAYERS + 1, 0));
+    }
+
+    {
+        std::unique_ptr<llama_model> hrm(llama_model_create(LLM_ARCH_HRM_TEXT, llama_model_default_params()));
+        init_model(*hrm, 6);
+        hrm->hparams.n_hrm_layers_per_stack = 1;
+        hrm->hparams.n_hrm_h_cycles         = 2;
+        hrm->hparams.n_hrm_l_cycles         = 2;
+        const int expected_hrm[6] = { 0, 0, 2, 0, 0, 2 };
+        for (int il = 0; il < 6; ++il) {
+            GGML_ASSERT(hrm->layer_phys(il) == expected_hrm[il]);
+        }
+        GGML_ASSERT(hrm->has_aliased_layers());
+        GGML_ASSERT(hrm->n_layer_unique() == 2);
+
+        std::unique_ptr<llama_model> nb(llama_model_create(LLM_ARCH_NANBEIGE, llama_model_default_params()));
+        init_model(*nb, 2);
+        GGML_ASSERT(nb->default_layer_schedule().empty());
+        GGML_ASSERT(!nb->has_aliased_layers());
+    }
+
     llama_backend_free();
     return 0;
 }
